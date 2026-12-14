@@ -1,16 +1,19 @@
 // ==UserScript==
-// @name         bilibili高清视频下载1080P
-// @namespace    https://github.com/yjln233/bilibili-video-download
-// @version      1.1.0
-// @description  Bilibili 全合集/全分P快速解析，支持自定义下拉菜单、当前视频默认勾选、标题/Logo快速下载、批量视频/音频/XML或ASS弹幕字幕、直链优先、DASH无损合流。
-// @author       yjln233
+// @name         BiliBili-video-downloader
+// @namespace    152b68005a6bfa181e0f9cf9d996be3e
+// @version      1.3.20261214
+// @updateURL    https://raw.githubusercontent.com/Mlk1225/TampermonkeyJS/main/BiliBili-video-downloader.user.js
+// @downloadURL  https://raw.githubusercontent.com/Mlk1225/TampermonkeyJS/main/BiliBili-video-downloader.user.js
+// @description  Bilibili 全合集/全分P快速解析，支持自定义下拉菜单、当前视频默认勾选、工具栏入口一键展开、批量视频/音频/XML或ASS弹幕字幕、直链优先、DASH无损合流。
+// @author       Mlk_255 + Deepseek
 // @match        https://www.bilibili.com/video/*
 // @match        https://www.bilibili.com/list/*
-// @icon         https://i0.hdslb.com/bfs/static/jinkela/long/images/512.png
+// @icon         https://www.bilibili.com/favicon.ico
 // @require      https://cdn.jsdelivr.net/npm/@ffmpeg/ffmpeg@0.11.6/dist/ffmpeg.min.js
 // @grant        GM_xmlhttpRequest
 // @grant        GM_download
 // @grant        GM_addStyle
+// @grant        GM_notification
 // @grant        unsafeWindow
 // @connect      api.bilibili.com
 // @connect      comment.bilibili.com
@@ -21,15 +24,14 @@
 // @connect      cdn.jsdelivr.net
 // @run-at       document-idle
 // @license      MIT
-// @downloadURL https://raw.githubusercontent.com/Mlk1225/TampermonkeyJS/main/BiliBili-video-downloader.user.js
-// @updateURL https://raw.githubusercontent.com/Mlk1225/TampermonkeyJS/main/BiliBili-video-downloader.user.js
+// @tag          feature
 // ==/UserScript==
 
 (function () {
   'use strict';
-  const PANEL_ID = 'tm-bili-downloader'; const BILI_BLUE = '#00AEEC';
-  const FALLBACK_LOGO =
-    'https://i0.hdslb.com/bfs/static/jinkela/long/images/512.png';
+  const PANEL_ID = 'tm-bili-downloader';
+  const BUTTON_ID = 'tm-bili-downloader-trigger';
+  const PANEL_WIDTH = 400;
   const CORE_PATH =
     'https://cdn.jsdelivr.net/npm/@ffmpeg/core-st@0.11.1/dist/ffmpeg-core.js';
   const QUALITY_FALLBACK = [
@@ -74,12 +76,10 @@
     search: '',
     busy: false,
     initSeq: 0,
-    scrollCurrentPending: false,
+    /* 已解析的地址：与当前 location.href 一致时不再重复解析 */
+    parsedHref: '',
   };
   const $ = (selector, root = document) => root.querySelector(selector);
-  const $$ = (selector, root = document) => [
-    ...root.querySelectorAll(selector),
-  ];
   const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
   function unsafeWindowSafe() {
     try {
@@ -157,91 +157,12 @@
 
   function setBusy(busy) {
     state.busy = busy;
-    $$(
-      `#${PANEL_ID} button,
-       #${PANEL_ID} input`,
-    ).forEach((el) => {
-      if (el.classList.contains('tm-min-btn')) {
-        return;
-      }
-
-      el.disabled = busy;
-    });
+    document
+      .querySelectorAll(`#${PANEL_ID} button, #${PANEL_ID} input`)
+      .forEach((el) => {
+        el.disabled = busy;
+      });
     updateSelectAllState();
-  }
-
-  /*
-   * =========================================================
-   * Logo
-   * =========================================================
-   */
-
-  function findOfficialLogo() {
-    const selectors = [
-      '#biliMainHeader .mini-header__logo',
-      '.bili-header .mini-header__logo',
-      '.left-entry__title .mini-header__logo',
-      '.mini-header__logo',
-      '.zhuzhan-icon',
-    ];
-    for (const selector of selectors) {
-      const element = document.querySelector(selector);
-      if (!element || element.closest(`#${PANEL_ID}`)) {
-        continue;
-      }
-
-      if (element.tagName?.toLowerCase() === 'svg') {
-        return element;
-      }
-
-      const svg = element.querySelector?.('svg');
-      if (svg) {
-        return svg;
-      }
-    }
-
-    return null;
-  }
-
-  function mountOfficialLogo() {
-    const host = $(`#${PANEL_ID} .tm-logo-host`);
-    if (!host) {
-      return false;
-    }
-
-    const official = findOfficialLogo();
-    if (official) {
-      const clone = official.cloneNode(true);
-      clone.removeAttribute('id');
-      clone.removeAttribute('style');
-      clone.classList.add('tm-bili-official-svg');
-      clone.setAttribute('aria-hidden', 'true');
-      host.innerHTML = '';
-      host.appendChild(clone);
-      host.classList.add('is-svg');
-      return true;
-    }
-
-    host.innerHTML = `
-      <img
-        class="tm-bili-fallback-logo"
-        src="${FALLBACK_LOGO}"
-        alt="bilibili"
-        draggable="false"
-      >
-    `;
-    host.classList.remove('is-svg');
-    return false;
-  }
-
-  function startLogoWatcher() {
-    let attempts = 0;
-    const timer = setInterval(() => {
-      attempts += 1;
-      if (mountOfficialLogo() || attempts >= 30) {
-        clearInterval(timer);
-      }
-    }, 500);
   }
 
   /*
@@ -287,12 +208,23 @@
     return apiJson(url.toString());
   }
 
+  /*
+   * pagelist 对固定 bvid 是不可变数据，
+   * 会话级缓存避免 SPA 跳回同一视频时重复拉取。
+   */
+  const pagelistCache = new Map();
   async function fetchPagelist(bvid) {
+    if (pagelistCache.has(bvid)) {
+      return pagelistCache.get(bvid);
+    }
+
     const url = new URL('https://api.bilibili.com/x/player/pagelist');
     url.searchParams.set('bvid', bvid);
     url.searchParams.set('jsonp', 'jsonp');
     const data = await apiJson(url.toString());
-    return Array.isArray(data) ? data : [];
+    const list = Array.isArray(data) ? data : [];
+    pagelistCache.set(bvid, list);
+    return list;
   }
 
   function getFreshInitialVideoData(currentBvid) {
@@ -451,48 +383,67 @@
       ).values(),
     ];
     setStatus(`正在并发解析 ${rawEpisodes.length} 个视频的分P…`);
-    const tree = await Promise.all(
-      rawEpisodes.map(async (episode) => {
-        let pages = [];
-        if (
-          episode.bvid === currentBvid &&
-          Array.isArray(videoData?.pages) &&
-          videoData.pages.length
-        ) {
-          pages = videoData.pages;
-        } else {
-          try {
-            pages = await fetchPagelist(episode.bvid);
-          } catch (err) {
-            console.warn(`[BiliDL] pagelist failed: ${episode.bvid}`, err);
-          }
+    /*
+     * 6 路并发池：
+     * 大合集同时打满几百个请求会触发风控（-412），
+     * 限流后合集大小只影响解析时长。
+     */
+    const PARSE_CONCURRENCY = 6;
+    let cursor = 0;
+    const parseOne = async (episode) => {
+      let pages = [];
+      if (
+        episode.bvid === currentBvid &&
+        Array.isArray(videoData?.pages) &&
+        videoData.pages.length
+      ) {
+        pages = videoData.pages;
+      } else {
+        try {
+          pages = await fetchPagelist(episode.bvid);
+        } catch (err) {
+          console.warn(`[BiliDL] pagelist failed: ${episode.bvid}`, err);
         }
+      }
 
-        if (!pages.length) {
-          pages = [
-            {
-              cid:
-                episode.cid ||
-                (episode.bvid === currentBvid ? videoData?.cid : 0),
-              page: 1,
-              part: episode.title,
-            },
-          ];
-        }
+      if (!pages.length) {
+        pages = [
+          {
+            cid:
+              episode.cid ||
+              (episode.bvid === currentBvid ? videoData?.cid : 0),
+            page: 1,
+            part: episode.title,
+          },
+        ];
+      }
 
-        return {
-          bvid: episode.bvid,
-          title: episode.title,
-          isSeason: episode.isSeason,
-          parts: pages
-            .filter((page) => page?.cid)
-            .map((page, index) => ({
-              cid: page.cid,
-              page: page.page || index + 1,
-              part: page.part || `P${index + 1}`,
-            })),
-        };
-      }),
+      return {
+        bvid: episode.bvid,
+        title: episode.title,
+        isSeason: episode.isSeason,
+        parts: pages
+          .filter((page) => page?.cid)
+          .map((page, index) => ({
+            cid: page.cid,
+            page: page.page || index + 1,
+            part: page.part || `P${index + 1}`,
+          })),
+      };
+    };
+    const tree = new Array(rawEpisodes.length);
+    const parseNext = async () => {
+      while (cursor < rawEpisodes.length) {
+        const index = cursor;
+        cursor += 1;
+        tree[index] = await parseOne(rawEpisodes[index]);
+      }
+    };
+    await Promise.all(
+      Array.from(
+        { length: Math.min(PARSE_CONCURRENCY, rawEpisodes.length) },
+        () => parseNext(),
+      ),
     );
     const collectionTitle =
       videoData?.ugc_season?.title ||
@@ -515,15 +466,9 @@
     }
 
     state.search = '';
-    state.scrollCurrentPending = true;
     const searchInput = $(`#${PANEL_ID} .tm-search`);
     if (searchInput) {
       searchInput.value = '';
-    }
-
-    const searchWrap = $(`#${PANEL_ID} .tm-search-wrap`);
-    if (searchWrap) {
-      searchWrap.classList.remove('open');
     }
 
     return {
@@ -569,58 +514,22 @@
     return sameVideo[0];
   }
 
-  function flashCurrentRow(row) {
-    if (!row) {
-      return;
-    }
-
-    row.classList.remove('tm-current-flash');
-    void row.offsetWidth;
-    row.classList.add('tm-current-flash');
-    setTimeout(() => {
-      row.classList.remove('tm-current-flash');
-    }, 1400);
-  }
-
-  function scrollCurrentItemToTop() {
-    if (!state.scrollCurrentPending || state.search) {
-      return;
-    }
-
+  /*
+   * 打开面板时把当前条目滚到顶部并闪一下。
+   * .tm-items 自带 position:relative，直接改 scrollTop 即可，
+   * 不用 scrollIntoView（会连带滚动页面，把绝对定位的面板一起带走）。
+   */
+  function revealCurrentRow() {
     const panel = document.getElementById(PANEL_ID);
     const list = $(`#${PANEL_ID} .tm-items`);
-    if (!panel || !list) {
+    const row = list?.querySelector('.tm-item[data-current="1"]');
+    if (!panel || panel.classList.contains('closed') || !row) {
       return;
     }
 
-    if (panel.classList.contains('minimized')) {
-      return;
-    }
-
-    if (list.offsetParent === null || list.clientHeight <= 0) {
-      return;
-    }
-
-    const currentRow = list.querySelector('.tm-item[data-current="1"]');
-    if (!currentRow) {
-      return;
-    }
-
-    requestAnimationFrame(() => {
-      if (
-        panel.classList.contains('minimized') ||
-        list.offsetParent === null ||
-        list.clientHeight <= 0
-      ) {
-        return;
-      }
-
-      list.scrollTop = Math.max(0, currentRow.offsetTop);
-      state.scrollCurrentPending = false;
-      requestAnimationFrame(() => {
-        flashCurrentRow(currentRow);
-      });
-    });
+    list.scrollTop = Math.max(0, row.offsetTop);
+    row.classList.add('tm-current-flash');
+    setTimeout(() => row.classList.remove('tm-current-flash'), 1400);
   }
 
   /*
@@ -839,12 +748,16 @@
    * =========================================================
    */
 
-  function requestArrayBufferUrl(url, onProgress) {
+  /*
+   * 媒体与文本共用一个 GM 请求封装：
+   * 两者只差 responseType。
+   */
+  function gmRequest(url, responseType, onProgress) {
     return new Promise((resolve, reject) => {
       GM_xmlhttpRequest({
         method: 'GET',
         url,
-        responseType: 'arraybuffer',
+        responseType,
         timeout: 120000,
         headers: {
           Referer: 'https://www.bilibili.com/',
@@ -856,46 +769,24 @@
           }
         },
         onload: (response) => {
-          if (
-            response.status >= 200 &&
-            response.status < 300 &&
-            response.response
-          ) {
-            resolve(response.response);
-          } else {
+          if (response.status < 200 || response.status >= 300) {
             reject(new Error(`HTTP ${response.status}`));
+            return;
           }
-        },
-        onerror: () => reject(new Error('媒体网络请求失败')),
-        ontimeout: () => reject(new Error('媒体网络请求超时')),
-      });
-    });
-  }
 
-  function requestTextUrl(url) {
-    return new Promise((resolve, reject) => {
-      GM_xmlhttpRequest({
-        method: 'GET',
-        url,
-        responseType: 'text',
-        timeout: 120000,
-        headers: {
-          Referer: 'https://www.bilibili.com/',
-          Origin: 'https://www.bilibili.com',
-        },
-        onload: (response) => {
-          const text =
-            typeof response.responseText === 'string'
-              ? response.responseText
-              : String(response.response || '');
-          if (response.status >= 200 && response.status < 300) {
-            resolve(text);
-          } else {
-            reject(new Error(`HTTP ${response.status}`));
+          const payload =
+            responseType === 'text'
+              ? String(response.response ?? response.responseText ?? '')
+              : response.response;
+          if (!payload) {
+            reject(new Error('响应为空'));
+            return;
           }
+
+          resolve(payload);
         },
-        onerror: () => reject(new Error('文本网络请求失败')),
-        ontimeout: () => reject(new Error('文本网络请求超时')),
+        onerror: () => reject(new Error('网络请求失败')),
+        ontimeout: () => reject(new Error('网络请求超时')),
       });
     });
   }
@@ -909,7 +800,7 @@
     let lastError = null;
     for (let i = 0; i < urls.length; i += 1) {
       try {
-        return await requestArrayBufferUrl(urls[i], onProgress);
+        return await gmRequest(urls[i], 'arraybuffer', onProgress);
       } catch (err) {
         lastError = err;
         console.warn(
@@ -1028,11 +919,85 @@
 
   /*
    * =========================================================
+   * 系统通知
+   * =========================================================
+   */
+
+  const NOTIFY_ICON =
+    'https://www.bilibili.com/favicon.ico';
+
+  function itemPageUrl(item) {
+    const base = `https://www.bilibili.com/video/${item?.bvid || ''}`;
+    return item?.pages > 1 && item?.page > 1
+      ? `${base}?p=${item.page}`
+      : base;
+  }
+
+  /*
+   * GM_notification 的 text 是纯文本，不支持真超链接；
+   * 失败清单以「标题：错误 + URL 明文」呈现（URL 可复制），
+   * 点击通知会打开第一个失败项的页面。
+   */
+  function notifyDownload(text, type, timeout, failedItems = []) {
+    const options = {
+      title: type === 'error' ? 'BiliDL 下载失败' : 'BiliDL 下载完成',
+      text,
+      image: NOTIFY_ICON,
+      timeout,
+    };
+
+    if (failedItems.length && failedItems[0]?.bvid) {
+      options.onclick = () => {
+        window.open(itemPageUrl(failedItems[0]), '_blank');
+      };
+    }
+
+    try {
+      GM_notification(options);
+    } catch (err) {
+      console.warn('[BiliDL] GM_notification 不可用：', err);
+    }
+  }
+
+  function buildFailureText(failed, failedItems, limit = 5) {
+    return failedItems
+      .slice(0, limit)
+      .map((item, index) => {
+        const detail = failed[index] || '失败';
+        return item?.bvid ? `${detail}\n${itemPageUrl(item)}` : detail;
+      })
+      .join('\n\n');
+  }
+
+  /*
+   * =========================================================
    * FFmpeg
    * =========================================================
    */
 
-  async function muxAndSave(videoBuf, audioBuf, outputName) {
+  /*
+   * 0.11.x 的实例 exit 过就不能再 run，
+   * 所以单例策略是：成功路径永不 exit、复用实例；
+   * 任何异常都重置单例，下次调用重建。
+   */
+  let ffmpegInstance = null;
+
+  function resetFFmpeg() {
+    if (!ffmpegInstance) {
+      return;
+    }
+
+    try {
+      ffmpegInstance.exit();
+    } catch { }
+    ffmpegInstance = null;
+  }
+
+  async function getFFmpeg() {
+    if (ffmpegInstance) {
+      return ffmpegInstance;
+    }
+
     if (typeof FFmpeg === 'undefined' || !FFmpeg.createFFmpeg) {
       throw new Error('FFmpeg.wasm 没有加载成功');
     }
@@ -1044,6 +1009,12 @@
       corePath: CORE_PATH,
     });
     await ffmpeg.load();
+    ffmpegInstance = ffmpeg;
+    return ffmpegInstance;
+  }
+
+  async function muxAndSave(videoBuf, audioBuf, outputName) {
+    const ffmpeg = await getFFmpeg();
     const token = `${Date.now()}_${Math.random().toString(36).slice(2)}`;
     const vin = `video_${token}.mp4`;
     const ain = `audio_${token}.m4a`;
@@ -1107,16 +1078,15 @@
         }),
         `${outputName}.mp4`,
       );
+    } catch (err) {
+      resetFFmpeg();
+      throw err;
     } finally {
       for (const path of [vin, ain, out]) {
         try {
           ffmpeg.FS('unlink', path);
         } catch { }
       }
-
-      try {
-        ffmpeg.exit();
-      } catch { }
     }
   }
 
@@ -1126,72 +1096,17 @@
    * =========================================================
    */
 
-  function dropdownArrowHtml() {
-    return `
-      <span
-        class="tm-select-arrow"
-        aria-hidden="true"
-      >
-        <svg
-          viewBox="0 0 20 20"
-        >
-          <path
-            d="M5 7.5L10 12.5L15 7.5"
-          ></path>
-        </svg>
-      </span>
-    `;
+  function getSelect(name) {
+    return $(`#${PANEL_ID} .tm-select[data-name="${name}"]`);
   }
 
-  function getDropdownRoot(name) {
-    return $(`#${PANEL_ID} .tm-dropdown[data-name="${name}"]`);
+  function getSelectValue(name) {
+    return getSelect(name)?.value || '';
   }
 
-  function getDropdownValue(name) {
-    return getDropdownRoot(name)?.dataset?.value || '';
-  }
-
-  function closeDropdowns(except = null) {
-    $$(`#${PANEL_ID} .tm-dropdown.open`).forEach((root) => {
-      if (root !== except) {
-        root.classList.remove('open');
-      }
-    });
-  }
-
-  function setDropdownValue(root, value, label = null) {
-    if (!root) {
-      return;
-    }
-
-    const stringValue = String(value ?? '');
-    root.dataset.value = stringValue;
-    const options = $$('.tm-select-option', root);
-    let selectedLabel = label;
-    options.forEach((option) => {
-      const selected = option.dataset.value === stringValue;
-      option.classList.toggle('selected', selected);
-      option.setAttribute('aria-selected', selected ? 'true' : 'false');
-      if (selected && selectedLabel == null) {
-        selectedLabel =
-          option.querySelector('.tm-option-text')?.textContent?.trim() ||
-          option.textContent.trim();
-      }
-    });
-    const labelEl = $('.tm-select-label', root);
-    if (labelEl) {
-      labelEl.textContent = selectedLabel || '请选择';
-    }
-  }
-
-  function setDropdownOptions(name, options, preferredValue = '') {
-    const root = getDropdownRoot(name);
-    if (!root) {
-      return;
-    }
-
-    const menu = $('.tm-select-menu', root);
-    if (!menu) {
+  function setSelectOptions(name, options, preferredValue = '') {
+    const select = getSelect(name);
+    if (!select) {
       return;
     }
 
@@ -1199,44 +1114,28 @@
       value: String(option.value),
       label: String(option.label),
     }));
-    menu.innerHTML = normalized
-      .map(
-        (option) => `
-            <button
-              type="button"
-              class="tm-select-option"
-              role="option"
-              data-value="${escapeHtml(option.value)}"
-            >
-              <span class="tm-option-text">
-                ${escapeHtml(option.label)}
-              </span>
-
-              <span class="tm-option-check">
-                ✓
-              </span>
-            </button>
-          `,
-      )
-      .join('');
     if (!normalized.length) {
-      root.dataset.value = '';
-      const labelEl = $('.tm-select-label', root);
-      if (labelEl) {
-        labelEl.textContent = '无可用选项';
-      }
-
+      select.innerHTML = '<option value="">无可用选项</option>';
+      select.value = '';
       return;
     }
 
+    select.innerHTML = normalized
+      .map(
+        (option) =>
+          `<option value="${escapeHtml(option.value)}">${escapeHtml(
+            option.label,
+          )}</option>`,
+      )
+      .join('');
     const preferred = String(preferredValue ?? '');
     const selected =
       normalized.find((option) => option.value === preferred) || normalized[0];
-    setDropdownValue(root, selected.value, selected.label);
+    select.value = selected.value;
   }
 
-  function initStaticDropdowns() {
-    setDropdownOptions(
+  function initStaticSelects() {
+    setSelectOptions(
       'codec',
       [
         {
@@ -1258,7 +1157,7 @@
       ],
       'auto',
     );
-    setDropdownOptions(
+    setSelectOptions(
       'subtitle',
       [
         {
@@ -1272,7 +1171,7 @@
       ],
       'ass',
     );
-    setDropdownOptions(
+    setSelectOptions(
       'danmakuSize',
       [
         {
@@ -1307,7 +1206,7 @@
    */
 
   function getSelectedQn() {
-    const value = getDropdownValue('quality');
+    const value = getSelectValue('quality');
     if (value === 'auto') {
       return 'auto';
     }
@@ -1316,15 +1215,15 @@
   }
 
   function getSelectedCodec() {
-    return getDropdownValue('codec') || 'auto';
+    return getSelectValue('codec') || 'auto';
   }
 
   function getSelectedSubtitleFormat() {
-    return getDropdownValue('subtitle') || 'ass';
+    return getSelectValue('subtitle') || 'ass';
   }
 
   function getSelectedDanmakuScale() {
-    const value = Number(getDropdownValue('danmakuSize') || 100);
+    const value = Number(getSelectValue('danmakuSize') || 100);
     if (!Number.isFinite(value) || value <= 0) {
       return 1;
     }
@@ -1463,9 +1362,22 @@
     return sanitize(`${item.videoTitle}${part} - ${suffix}`);
   }
 
+  /*
+   * 清晰度探测按 bvid+cid 会话级缓存：
+   * 同一视频切分P来回跳不再重复请求。
+   * 失败不缓存，下次跳转自动重试。
+   */
+  const probeFormatsCache = new Map();
   async function probeFormats(item) {
     if (!item) {
       state.formats = [];
+      renderFormats();
+      return;
+    }
+
+    const cacheKey = `${item.bvid}_${item.cid}`;
+    if (probeFormatsCache.has(cacheKey)) {
+      state.formats = probeFormatsCache.get(cacheKey);
       renderFormats();
       return;
     }
@@ -1474,6 +1386,7 @@
       setStatus('正在读取可用清晰度…');
       const data = await fetchPlayData(item, 127);
       state.formats = normalizeFormats(data);
+      probeFormatsCache.set(cacheKey, state.formats);
       renderFormats();
     } catch (err) {
       console.warn('[BiliDL] quality probe failed:', err);
@@ -1483,7 +1396,7 @@
   }
 
   function renderFormats() {
-    const previous = String(getDropdownValue('quality') || '');
+    const previous = String(getSelectValue('quality') || '');
     const formats = state.formats.length
       ? state.formats
       : QUALITY_FALLBACK.filter((item) => item.qn <= 80);
@@ -1496,12 +1409,10 @@
           : formats.some((item) => item.qn === 80)
             ? 80
             : formats[0]?.qn || '';
-    setDropdownOptions(
+    setSelectOptions(
       'quality',
       [
-        /*
-         * 固定置顶，不依赖当前视频探测到的档位。
-         */
+        // 固定置顶，不依赖当前视频探测到的档位。
         {
           value: 'auto',
           label: 'Auto（视频最高清晰度）',
@@ -1544,18 +1455,25 @@
     checkbox.disabled = state.busy;
   }
 
-  function updateSelectedCount() {
-    const el = $(`#${PANEL_ID} .tm-selected-count`);
-    if (el) {
-      el.textContent = `已选 ${state.selectedKeys.size}`;
+  /*
+   * 列表头部只留一处计数：已选 / 总数。
+   * 搜索时追加命中数，避免过滤后丢掉规模感。
+   */
+  function syncSelectionUI() {
+    const hint = $(`#${PANEL_ID} .tm-items-hint`);
+    if (hint) {
+      const total = state.items.length;
+      const selected = state.selectedKeys.size;
+      hint.textContent = state.search
+        ? `${selected}/${total} 项, 匹配 ${getVisibleItems().length}`
+        : `${selected}/${total} 项`;
     }
 
     updateSelectAllState();
   }
 
-  function renderItems() {
+  function renderItems(reveal = false) {
     const list = $(`#${PANEL_ID} .tm-items`);
-    const hint = $(`#${PANEL_ID} .tm-items-hint`);
     if (!list) {
       return;
     }
@@ -1566,11 +1484,7 @@
     list.innerHTML = '';
     if (!items.length) {
       list.innerHTML = '<div class="tm-empty">没有匹配的视频</div>';
-      if (hint) {
-        hint.textContent = '0 项';
-      }
-
-      updateSelectedCount();
+      syncSelectionUI();
       return;
     }
 
@@ -1582,36 +1496,22 @@
       }
 
       row.innerHTML = `
-          <input
-            class="tm-item-check"
-            type="checkbox"
-            data-key="${escapeHtml(item.key)}"
-            ${state.selectedKeys.has(item.key) ? 'checked' : ''}
-            title="勾选后可批量下载"
-          >
+        <input class="tm-item-check" type="checkbox" data-key="${escapeHtml(item.key)}" ${state.selectedKeys.has(item.key)
+        ? 'checked' : '' } title="勾选后可批量下载">
 
-          <span class="tm-item-index">
-            ${escapeHtml(itemIndexText(item, index))}
-          </span>
+        <span class="tm-item-index">
+          ${escapeHtml(itemIndexText(item, index))}
+        </span>
 
-          <span
-            class="tm-item-title"
-            data-key="${escapeHtml(item.key)}"
-            title="单击直接下载：${escapeHtml(itemLabel(item))}"
-          >
-            ${escapeHtml(itemLabel(item))}
-          </span>
-        `;
+        <span class="tm-item-title" data-key="${escapeHtml(item.key)}" title="单击直接下载：${escapeHtml(itemLabel(item))}">
+          ${escapeHtml(itemLabel(item))}
+        </span>`;
       list.appendChild(row);
     });
-    if (hint) {
-      hint.textContent = state.search
-        ? `${items.length}/${state.items.length} 项`
-        : `${state.items.length} 项`;
+    syncSelectionUI();
+    if (reveal) {
+      revealCurrentRow();
     }
-
-    updateSelectedCount();
-    scrollCurrentItemToTop();
   }
 
   function findItem(key) {
@@ -1637,6 +1537,14 @@
      * 用户明确选这两种编码时直接走 DASH。
      */
     if (codecPref === 'hevc' || codecPref === 'av1') {
+      return false;
+    }
+
+    /*
+     * 80 以上的档位不存在完整单文件 durl，
+     * 批量下载时这一发请求纯属浪费，直接走 DASH。
+     */
+    if (Number(requestedQn) > 80) {
       return false;
     }
 
@@ -1706,8 +1614,8 @@
     const codecPref = options.codecPref || getSelectedCodec();
     let qualityLabel =
       options.qualityLabel ||
-      getDropdownRoot('quality')
-        ?.querySelector('.tm-select-label')
+      getSelect('quality')
+        ?.selectedOptions?.[0]
         ?.textContent?.trim() ||
       String(rawQn);
     /*
@@ -1865,10 +1773,11 @@
       throw new Error('当前条目没有 CID，无法读取弹幕。');
     }
 
-    const xml = await requestTextUrl(
+    const xml = await gmRequest(
       `https://comment.bilibili.com/${encodeURIComponent(
         String(item.cid),
       )}.xml`,
+      'text',
     );
     if (!xml) {
       throw new Error('没有读取到弹幕 XML。');
@@ -2070,7 +1979,7 @@
 
   /*
    * =========================================================
-   * Logo 极速下载
+   * 画质标签
    * =========================================================
    */
 
@@ -2080,30 +1989,6 @@
       QUALITY_FALLBACK.find((item) => item.qn === Number(qn))?.label ||
       `画质 ${qn}`
     );
-  }
-
-  function pickQuickQn(data) {
-    /*
-     * 上限为 1080P60。
-     */
-    const maxQn = 116;
-    const available = [
-      ...new Set(
-        (data?.dash?.video || [])
-          .map((stream) => Number(stream?.id || 0))
-          .filter((qn) => qn > 0 && qn <= maxQn),
-      ),
-    ].sort((a, b) => b - a);
-    if (available.length) {
-      return available[0];
-    }
-
-    const actual = Number(data?.quality || 0);
-    if (actual > 0 && actual <= maxQn) {
-      return actual;
-    }
-
-    throw new Error('没有找到不高于 1080P60 的可下载视频流。');
   }
 
   /*
@@ -2130,87 +2015,6 @@
     }
 
     throw new Error('没有找到可下载的视频流。');
-  }
-
-  let quickToastTimer = null;
-  function showQuickToast(text, type = '', duration = 0) {
-    const panel = document.getElementById(PANEL_ID);
-    if (!panel) {
-      return;
-    }
-
-    let toast = document.getElementById(`${PANEL_ID}-quick-toast`);
-    if (!toast) {
-      toast = document.createElement('div');
-      toast.id = `${PANEL_ID}-quick-toast`;
-      document.body.appendChild(toast);
-    }
-
-    const rect = panel.getBoundingClientRect();
-    toast.style.left = `${Math.max(
-      8,
-      Math.min(rect.left, window.innerWidth - 338),
-    )}px`;
-    toast.style.top = `${Math.min(window.innerHeight - 60, rect.bottom + 8)}px`;
-    toast.textContent = text;
-    toast.dataset.type = type;
-    toast.classList.add('show');
-    if (quickToastTimer) {
-      clearTimeout(quickToastTimer);
-      quickToastTimer = null;
-    }
-
-    if (duration > 0) {
-      quickToastTimer = setTimeout(() => {
-        toast.classList.remove('show');
-      }, duration);
-    }
-  }
-
-  async function startQuickCurrent() {
-    if (state.busy) {
-      showQuickToast('已有下载任务正在进行，请勿重复点击。', 'warn', 2200);
-      return;
-    }
-
-    const item = getCurrentItem() || state.items[0];
-    if (!item) {
-      showQuickToast('视频仍在解析，请稍后再点 Logo。', 'error', 2500);
-      return;
-    }
-
-    setBusy(true);
-    const panel = document.getElementById(PANEL_ID);
-    panel?.classList.add('quick-busy');
-    showQuickToast('已开始解析下载，请勿重复点击…', 'loading');
-    try {
-      const data = await fetchPlayData(item, 116);
-      if (!data?.dash) {
-        throw new Error('当前视频没有 DASH 视频流。');
-      }
-
-      const requestedQn = pickQuickQn(data);
-      const qualityLabel = quickQualityLabel(requestedQn, data);
-      showQuickToast(`正在下载 ${qualityLabel}，请勿重复点击。`, 'loading');
-      await withRetry(qualityLabel, 1, 1, () =>
-        downloadOne(item, 1, 1, {
-          requestedQn,
-          codecPref: 'auto',
-          qualityLabel,
-          playData: data,
-        }),
-      );
-      setStatus(`下载完成：${qualityLabel} · ${itemLabel(item)}`, 'ok');
-      setProgress(100, '完成');
-      showQuickToast(`${qualityLabel} 下载完成。`, 'ok', 2800);
-    } catch (err) {
-      console.error('[BiliDL] quick download failed:', err);
-      setStatus(`极速下载失败：${err?.message || err}`, 'error');
-      showQuickToast(`下载失败：${err?.message || err}`, 'error', 3500);
-    } finally {
-      panel?.classList.remove('quick-busy');
-      setBusy(false);
-    }
   }
 
   /*
@@ -2259,37 +2063,25 @@
     throw lastError;
   }
 
-  async function startSingle(item) {
-    if (state.busy || !item) {
-      return;
-    }
-
-    setBusy(true);
-    try {
-      await withRetry(itemLabel(item), 1, 1, () => downloadOne(item, 1, 1));
-      setStatus(`下载完成：${itemLabel(item)}`, 'ok');
-      setProgress(100, '完成');
-    } catch (err) {
-      console.error('[BiliDL] single download failed:', err);
-      setStatus(`失败：${err?.message || err}`, 'error');
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  async function startSelected() {
+  /*
+   * 四个入口共用一条批处理流水线：
+   * busy 守卫 → 逐条 withRetry → 失败聚合 → 状态 + 系统通知。
+   * 差异只有任务函数、文案与条目间隔，靠 options 传入。
+   */
+  async function runBatch(items, task, options = {}) {
+    const { label = '下载', hint = '下载', gap = 250 } = options;
     if (state.busy) {
       return;
     }
 
-    const items = selectedItems();
     if (!items.length) {
-      throw new Error('请先勾选要批量下载的视频。');
+      throw new Error(`请先勾选要${hint}的视频。`);
     }
 
     setBusy(true);
     let completed = 0;
     const failed = [];
+    const failedItems = [];
     try {
       for (let i = 0; i < items.length; i += 1) {
         /*
@@ -2297,317 +2089,202 @@
          */
         try {
           await withRetry(itemLabel(items[i]), i + 1, items.length, () =>
-            downloadOne(items[i], i + 1, items.length),
+            task(items[i], i + 1, items.length),
           );
           completed += 1;
         } catch (err) {
-          console.error('[BiliDL] 条目下载失败：', itemLabel(items[i]), err);
+          console.error(`[BiliDL] ${label}失败：`, itemLabel(items[i]), err);
           failed.push(`${itemLabel(items[i])}：${err?.message || err}`);
+          failedItems.push(items[i]);
         }
 
         if (i < items.length - 1) {
-          await sleep(250);
+          await sleep(gap);
         }
       }
-    } catch (err) {
-      console.error('[BiliDL]', err);
-      failed.push(`${err?.message || err}`);
     } finally {
       setBusy(false);
     }
 
-    if (failed.length) {
-      const preview = failed.slice(0, 3).join('；');
-      setStatus(
-        `完成 ${completed}/${items.length}，失败 ${failed.length} 条：${preview}${failed.length > 3 ? ' …' : ''
-        }`,
-        'error',
+    if (!failed.length) {
+      setStatus(`${label}全部完成：${completed}/${items.length}`, 'ok');
+      setProgress(100, `${label}完成 ${completed}/${items.length}`);
+      notifyDownload(
+        `${label}全部完成：${completed}/${items.length}`,
+        'ok',
+        4500,
       );
-      setProgress(100, `完成 ${completed}/${items.length}`);
       return;
     }
 
-    setStatus(`全部完成：${completed}/${items.length}`, 'ok');
-    setProgress(100, `完成 ${completed}/${items.length}`);
-  }
-
-  async function startSelectedAudio() {
-    if (state.busy) {
-      return;
-    }
-
-    const items = selectedItems();
-    if (!items.length) {
-      throw new Error('请先勾选要下载音频的视频。');
-    }
-
-    setBusy(true);
-    let completed = 0;
-    const failed = [];
-    try {
-      for (let i = 0; i < items.length; i += 1) {
-        /*
-         * 单条出错重试耗尽后只记录，不中断整批。
-         */
-        try {
-          await withRetry(itemLabel(items[i]), i + 1, items.length, () =>
-            downloadAudioOne(items[i], i + 1, items.length),
-          );
-          completed += 1;
-        } catch (err) {
-          console.error('[BiliDL] 音频下载失败：', itemLabel(items[i]), err);
-          failed.push(`${itemLabel(items[i])}：${err?.message || err}`);
-        }
-
-        if (i < items.length - 1) {
-          await sleep(250);
-        }
-      }
-    } catch (err) {
-      console.error('[BiliDL] audio download failed:', err);
-      failed.push(`${err?.message || err}`);
-    } finally {
-      setBusy(false);
-    }
-
-    if (failed.length) {
-      const preview = failed.slice(0, 3).join('；');
-      setStatus(
-        `音频完成 ${completed}/${items.length}，失败 ${failed.length} 条：${preview}${failed.length > 3 ? ' …' : ''
-        }`,
-        'error',
-      );
-      setProgress(100, `音频完成 ${completed}/${items.length}`);
-      return;
-    }
-
-    setStatus(`音频全部完成：${completed}/${items.length}`, 'ok');
-    setProgress(100, `音频完成 ${completed}/${items.length}`);
-  }
-
-  async function startSelectedSubtitles() {
-    if (state.busy) {
-      return;
-    }
-
-    const items = selectedItems();
-    if (!items.length) {
-      throw new Error('请先勾选要下载弹幕字幕的视频。');
-    }
-
-    const format = getSelectedSubtitleFormat();
-    setBusy(true);
-    let completed = 0;
-    const failed = [];
-    try {
-      for (let i = 0; i < items.length; i += 1) {
-        /*
-         * 单条出错重试耗尽后只记录，不中断整批。
-         */
-        try {
-          await withRetry(itemLabel(items[i]), i + 1, items.length, () =>
-            downloadSubtitleOne(items[i], i + 1, items.length, format),
-          );
-          completed += 1;
-        } catch (err) {
-          console.error('[BiliDL] 弹幕下载失败：', itemLabel(items[i]), err);
-          failed.push(`${itemLabel(items[i])}：${err?.message || err}`);
-        }
-
-        if (i < items.length - 1) {
-          await sleep(120);
-        }
-      }
-    } catch (err) {
-      console.error('[BiliDL] subtitle download failed:', err);
-      failed.push(`${err?.message || err}`);
-    } finally {
-      setBusy(false);
-    }
-
-    if (failed.length) {
-      const preview = failed.slice(0, 3).join('；');
-      setStatus(
-        `弹幕完成 ${completed}/${items.length}，失败 ${failed.length} 条：${preview}${failed.length > 3 ? ' …' : ''
-        }`,
-        'error',
-      );
-      setProgress(100, `弹幕 ${completed}/${items.length}`);
-      return;
-    }
-
+    const preview = failed.slice(0, 3).join('；');
     setStatus(
-      `${format.toUpperCase()} 弹幕全部完成：${completed}/${items.length}`,
-      'ok',
+      `${label}完成 ${completed}/${items.length}，失败 ${failed.length} 条：${preview}${failed.length > 3 ? ' …' : ''
+      }`,
+      'error',
     );
-    setProgress(100, `弹幕 ${completed}/${items.length}`);
+    setProgress(100, `${label}完成 ${completed}/${items.length}`);
+    notifyDownload(
+      `${label}完成 ${completed}/${items.length}，失败 ${failed.length} 条\n\n${buildFailureText(
+        failed,
+        failedItems,
+      )}${failed.length > 5 ? `\n\n…其余 ${failed.length - 5} 条见控制台` : ''}`,
+      'error',
+      10000,
+      failedItems,
+    );
+  }
+
+  function startSingle(item) {
+    if (!item) {
+      return;
+    }
+
+    return runBatch([item], (entry, index, total) =>
+      downloadOne(entry, index, total),
+    );
+  }
+
+  function startSelected() {
+    return runBatch(selectedItems(), (item, index, total) =>
+      downloadOne(item, index, total),
+    );
+  }
+
+  function startSelectedAudio() {
+    return runBatch(
+      selectedItems(),
+      (item, index, total) => downloadAudioOne(item, index, total),
+      { label: '音频', hint: '下载音频' },
+    );
+  }
+
+  function startSelectedSubtitles() {
+    const format = getSelectedSubtitleFormat();
+    return runBatch(
+      selectedItems(),
+      (item, index, total) => downloadSubtitleOne(item, index, total, format),
+      { label: `${format.toUpperCase()} 弹幕`, hint: '下载弹幕字幕', gap: 120 },
+    );
   }
 
   /*
    * =========================================================
-   * 拖拽 / 最小化
+   * 开合 / 锚定 / 工具栏注入
    * =========================================================
    */
 
-  /*
-   * 悬浮窗位置持久化。
-   *
-   * 只记住用户自己调整过的位置，
-   * 没调整过时仍然走样式表里的默认定位。
-   */
-  const PANEL_POSITION_KEY = 'tm-bili-downloader-position';
-  function applyPanelPosition(panel, left, top) {
-    const maxLeft = Math.max(0, window.innerWidth - panel.offsetWidth);
-    const maxTop = Math.max(0, window.innerHeight - panel.offsetHeight);
-    panel.style.left = `${Math.min(Math.max(0, left), maxLeft)}px`;
-    panel.style.top = `${Math.min(Math.max(0, top), maxTop)}px`;
-    panel.style.right = 'auto';
-    panel.dataset.positioned = '1';
+  function isPanelOpen() {
+    const panel = document.getElementById(PANEL_ID);
+    return !!panel && !panel.classList.contains('closed');
   }
 
-  function savePanelPosition(panel) {
-    if (panel.dataset.positioned !== '1') {
+  function closePanel() {
+    const panel = document.getElementById(PANEL_ID);
+    if (panel) {
+      panel.classList.add('closed');
+    }
+  }
+
+  function positionPanel(panel) {
+    const trigger = document.getElementById(BUTTON_ID);
+    if (!trigger) {
       return;
     }
 
-    const rect = panel.getBoundingClientRect();
-    try {
-      window.localStorage.setItem(
-        PANEL_POSITION_KEY,
-        JSON.stringify({
-          left: Math.round(rect.left),
-          top: Math.round(rect.top),
-        }),
-      );
-    } catch (err) {
-      console.warn('[BiliDL] 保存窗口位置失败：', err);
-    }
-  }
-
-  function restorePanelPosition(panel) {
-    let saved = null;
-    try {
-      saved = JSON.parse(
-        window.localStorage.getItem(PANEL_POSITION_KEY) || 'null',
-      );
-    } catch (err) {
-      saved = null;
-    }
-
-    if (!saved || !Number.isFinite(saved.left) || !Number.isFinite(saved.top)) {
-      return;
-    }
-
-    applyPanelPosition(panel, saved.left, saved.top);
-  }
-
-  function clampPanelToViewport(panel) {
-    if (panel.dataset.positioned !== '1') {
-      return;
-    }
-
-    const rect = panel.getBoundingClientRect();
-    applyPanelPosition(panel, rect.left, rect.top);
-  }
-
-  function pinPanelToCurrentScreenPosition(panel) {
-    const rect = panel.getBoundingClientRect();
-    panel.style.left = `${rect.left}px`;
-    panel.style.top = `${rect.top}px`;
-    panel.style.right = 'auto';
-    panel.dataset.positioned = '1';
-  }
-
-  function bindDragAndMin(panel) {
-    const header = $(`#${PANEL_ID} .tm-head`);
-    const minBtn = $(`#${PANEL_ID} .tm-min-btn`);
-    let dragging = false;
-    let dragMoved = false;
-    let startX = 0;
-    let startY = 0;
-    let startLeft = 0;
-    let startTop = 0;
-    minBtn.addEventListener('click', (event) => {
-      event.stopPropagation();
-      pinPanelToCurrentScreenPosition(panel);
-      const minimized = panel.classList.toggle('minimized');
-      minBtn.textContent = minimized ? '+' : '−';
-      minBtn.title = minimized ? '展开' : '最小化';
-      closeDropdowns();
-      if (!minimized) {
-        requestAnimationFrame(() => {
-          requestAnimationFrame(() => {
-            clampPanelToViewport(panel);
-            scrollCurrentItemToTop();
-          });
-        });
-      }
-    });
-    header.addEventListener('mousedown', (event) => {
-      if (event.button !== 0 || event.target.closest('button')) {
-        return;
-      }
-
-      const rect = panel.getBoundingClientRect();
-      panel.style.left = `${rect.left}px`;
-      panel.style.top = `${rect.top}px`;
-      panel.style.right = 'auto';
-      dragging = true;
-      dragMoved = false;
-      startX = event.clientX;
-      startY = event.clientY;
-      startLeft = rect.left;
-      startTop = rect.top;
-      header.classList.add('dragging');
-      event.preventDefault();
-    });
-    document.addEventListener('mousemove', (event) => {
-      if (!dragging) {
-        return;
-      }
-
-      if (
-        Math.abs(event.clientX - startX) > 3 ||
-        Math.abs(event.clientY - startY) > 3
-      ) {
-        dragMoved = true;
-      }
-
-      const maxLeft = Math.max(0, window.innerWidth - panel.offsetWidth);
-      const maxTop = Math.max(0, window.innerHeight - panel.offsetHeight);
-      const left = Math.max(
-        0,
-        Math.min(maxLeft, startLeft + event.clientX - startX),
-      );
-      const top = Math.max(
-        0,
-        Math.min(maxTop, startTop + event.clientY - startY),
-      );
-      panel.style.left = `${left}px`;
-      panel.style.top = `${top}px`;
-    });
-    document.addEventListener('mouseup', () => {
-      if (!dragging) {
-        return;
-      }
-
-      dragging = false;
-      header.classList.remove('dragging');
-      if (dragMoved) {
-        panel.dataset.positioned = '1';
-        savePanelPosition(panel);
-        panel.dataset.justDragged = '1';
-        setTimeout(() => {
-          delete panel.dataset.justDragged;
-        }, 0);
-      }
-    });
+    const rect = trigger.getBoundingClientRect();
+    const scrollX = window.scrollX;
+    const scrollY = window.scrollY;
+    const width = panel.offsetWidth || PANEL_WIDTH;
     /*
-     * 视口变化后把已定位的面板收回可视区域。
+     * 左缘对齐按钮左缘；向右溢出时收回，
+     * 两侧各留 8px 安全边距。
      */
-    window.addEventListener('resize', () => {
-      clampPanelToViewport(panel);
+    const left = Math.min(
+      scrollX + Math.max(8, window.innerWidth - width - 8),
+      Math.max(scrollX + 8, rect.left + scrollX),
+    );
+    const top = rect.bottom + scrollY + 18;
+    panel.style.left = `${Math.round(left)}px`;
+    panel.style.top = `${Math.round(top)}px`;
+  }
+
+  /*
+   * 解析按需触发：面板默认关闭，只有真正要用时才发请求。
+   */
+  function parseIfNeeded() {
+    if (state.parsedHref === location.href) {
+      return;
+    }
+
+    initPage().catch((err) => {
+      setStatus(`解析失败：${err?.message || err}`, 'error');
     });
+  }
+
+  function togglePanel() {
+    const panel = document.getElementById(PANEL_ID);
+    if (!panel) {
+      return;
+    }
+
+    if (isPanelOpen()) {
+      closePanel();
+      return;
+    }
+
+    positionPanel(panel);
+    panel.classList.remove('closed');
+    parseIfNeeded();
+    revealCurrentRow();
+  }
+
+  function createTriggerButton() {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.id = BUTTON_ID;
+    btn.title = '视频下载';
+    btn.innerHTML = `
+      <svg viewBox="0 0 24 24" aria-hidden="true">
+        <path d="M12 4v11"></path>
+        <path d="M7 11l5 5 5-5"></path>
+        <path d="M5 20h14"></path>
+      </svg>
+      <span>下载</span>
+    `;
+    btn.addEventListener('click', (event) => {
+      event.stopPropagation();
+      togglePanel();
+    });
+    return btn;
+  }
+
+  /*
+   * 工具栏是 Vue 管的 DOM，SPA 换页、宽屏切换都会重建容器。
+   * 已有节点断连时复用同一元素（监听器保留）重新插入。
+   */
+  function ensureToolbarButton() {
+    const existing = document.getElementById(BUTTON_ID);
+    if (existing && existing.isConnected) {
+      return true;
+    }
+
+    const container =
+      $('#arc_toolbar_report .video-toolbar-left') ||
+      $('#playlistToolbar .video-toolbar-left');
+    if (!container) {
+      return false;
+    }
+
+    const btn = existing || createTriggerButton();
+    /*
+     * 追加到末尾而不是插在 .video-tool-more 与 .teleport 之间：
+     * 中间插入会把后面兄弟节点的索引整体顶偏，Vue 重渲染时更容易错位；
+     * 末尾追加只在最后多一个节点，视觉位置仍是"更多"之后。
+     */
+    container.appendChild(btn);
+
+    return true;
   }
 
   /*
@@ -2625,321 +2302,40 @@
     panel = document.createElement('section');
     panel.id = PANEL_ID;
     /*
-     * 默认最小化。
+     * 默认隐藏，由工具栏按钮控制开合。
      */
-    panel.classList.add('minimized');
+    panel.classList.add('closed');
     panel.innerHTML = `
-      <div class="tm-head">
-
-        <div class="tm-brand">
-
-          <div class="tm-brand-line">
-
-            <div
-              class="tm-logo-host"
-              role="button"
-              tabindex="0"
-              title="点击下载，长按拖动"
-              aria-label="点击下载当前视频，长按拖动窗口"
-            >
-
-              <img
-                class="tm-bili-fallback-logo"
-                src="${FALLBACK_LOGO}"
-                alt="bilibili"
-                draggable="false"
-              >
-
-            </div>
-
-            <div class="tm-brand-divider"></div>
-
-            <span class="tm-brand-name">
-              视频下载
-            </span>
-
-          </div>
-
-        </div>
-
-        <div class="tm-head-actions">
-
-          <button
-            type="button"
-            class="tm-icon-btn tm-min-btn"
-            title="展开"
-          >
-            +
-          </button>
-
-        </div>
-
-      </div>
-
-      <div class="tm-body">
-
-        <div class="tm-row">
-
-          <label>
-            清晰度
-          </label>
-
-          <div
-            class="tm-dropdown"
-            data-name="quality"
-            data-value=""
-          >
-
-            <button
-              type="button"
-              class="tm-select-trigger"
-              aria-haspopup="listbox"
-            >
-
-              <span class="tm-select-label">
-                读取中…
-              </span>
-
-              ${dropdownArrowHtml()}
-
-            </button>
-
-            <div
-              class="tm-select-menu"
-              role="listbox"
-            ></div>
-
-          </div>
-
-        </div>
-
-        <div class="tm-row">
-
-          <label>
-            编码
-          </label>
-
-          <div
-            class="tm-dropdown"
-            data-name="codec"
-            data-value="auto"
-          >
-
-            <button
-              type="button"
-              class="tm-select-trigger"
-              aria-haspopup="listbox"
-            >
-
-              <span class="tm-select-label">
-                自动（优先 H.264）
-              </span>
-
-              ${dropdownArrowHtml()}
-
-            </button>
-
-            <div
-              class="tm-select-menu"
-              role="listbox"
-            ></div>
-
-          </div>
-
-        </div>
-
         <div class="tm-list-head">
-
-          <label class="tm-select-all-wrap">
-
-            <input
-              type="checkbox"
-              class="tm-select-all"
-            >
-
-            <span>
-              全选
-            </span>
-
-          </label>
-
-          <div class="tm-list-tools">
-
-            <span class="tm-items-hint">
-              0 项
-            </span>
-
-            <div class="tm-search-wrap">
-
-              <input
-                class="tm-search"
-                type="text"
-                placeholder="搜索标题 / 分P…"
-                autocomplete="off"
-              >
-
-              <button
-                type="button"
-                class="tm-search-toggle"
-                data-action="toggle-search"
-                title="搜索"
-              >
-
-                <svg
-                  viewBox="0 0 24 24"
-                  aria-hidden="true"
-                >
-                  <circle
-                    cx="11"
-                    cy="11"
-                    r="6.5"
-                  ></circle>
-
-                  <path
-                    d="M16 16l4 4"
-                  ></path>
-                </svg>
-
-              </button>
-
-            </div>
-
-          </div>
-
+          <label class="tm-select-all-wrap"> <input type="checkbox" class="tm-select-all">
+          <span>全选</span> </label>
+          <div class="tm-list-tools"><span class="tm-items-hint">0/0 项</span> <input class="tm-search" type="text" placeholder="搜索标题 / 分P…" autocomplete="off"> </div>
         </div>
-
         <div class="tm-items"></div>
-
-        <div class="tm-summary">
-
-          <span class="tm-selected-count">
-            已选 0
-          </span>
-
-          <span>
-            点标题可直接下载
-          </span>
-
+        <div class="tm-options"> 
+          <label>清晰度<select class="tm-select" data-name="quality"></select> </label> 
+          <label>编码<select class="tm-select" data-name="codec"></select> </label>
         </div>
-
         <div class="tm-download-actions">
-
-          <button
-            type="button"
-            class="tm-download"
-            data-action="download"
-          >
-            下载已勾选视频
-          </button>
-
-          <button
-            type="button"
-            class="tm-download"
-            data-action="download-audio"
-          >
-            下载已勾选音频
-          </button>
-
+          <button type="button" class="tm-download" data-action="download">下载已勾选视频</button>
+          <button type="button" class="tm-download" data-action="download-audio">下载已勾选音频</button>
         </div>
-
         <div class="tm-subtitle-actions">
-
-          <div
-            class="tm-dropdown"
-            data-name="subtitle"
-            data-value="ass"
-          >
-
-            <button
-              type="button"
-              class="tm-select-trigger"
-              aria-haspopup="listbox"
-            >
-
-              <span class="tm-select-label">
-                ASS 播放器字幕
-              </span>
-
-              ${dropdownArrowHtml()}
-
-            </button>
-
-            <div
-              class="tm-select-menu"
-              role="listbox"
-            ></div>
-
-          </div>
-
-          <div
-            class="tm-dropdown"
-            data-name="danmakuSize"
-            data-value="100"
-          >
-
-            <button
-              type="button"
-              class="tm-select-trigger"
-              aria-haspopup="listbox"
-              title="弹幕字号"
-            >
-
-              <span class="tm-select-label">
-                100%
-              </span>
-
-              ${dropdownArrowHtml()}
-
-            </button>
-
-            <div
-              class="tm-select-menu"
-              role="listbox"
-            ></div>
-
-          </div>
-
-          <button
-            type="button"
-            class="tm-download"
-            data-action="download-subtitle"
-          >
-            下载已勾选字幕
-          </button>
-
+          <select class="tm-select" data-name="subtitle"></select>
+          <select class="tm-select" data-name="danmakuSize" title="弹幕字号"></select>
+          <button type="button" class="tm-download" data-action="download-subtitle">下载已勾选字幕</button>
         </div>
-
         <div class="tm-status-card">
-
           <div class="tm-status-line">
-
-            <div class="tm-status">
-              正在解析视频…
-            </div>
-
-            <div class="tm-progress-text">
-              等待
-            </div>
-
+            <div class="tm-status">打开面板后开始解析</div>
+            <div class="tm-progress-text">待命</div>
           </div>
-
           <div class="tm-progress-track">
-
-            <div class="tm-progress-fill">
-            </div>
-
+            <div class="tm-progress-fill"> </div>
           </div>
-
-        </div>
-
-      </div>
-    `;
+        </div>`;
     document.body.appendChild(panel);
-    restorePanelPosition(panel);
-    bindDragAndMin(panel);
-    initStaticDropdowns();
-    mountOfficialLogo();
-    startLogoWatcher();
+    initStaticSelects();
     panel.addEventListener('input', (event) => {
       if (!event.target.matches('.tm-search')) {
         return;
@@ -2977,49 +2373,10 @@
           state.selectedKeys.delete(key);
         }
 
-        updateSelectedCount();
+        syncSelectionUI();
       }
     });
     panel.addEventListener('click', async (event) => {
-      /*
-       * 自定义下拉框。
-       */
-      const option = event.target.closest('.tm-select-option');
-      if (option) {
-        const root = option.closest('.tm-dropdown');
-        setDropdownValue(
-          root,
-          option.dataset.value,
-          option.querySelector('.tm-option-text')?.textContent?.trim(),
-        );
-        root.classList.remove('open');
-        return;
-      }
-
-      const trigger = event.target.closest('.tm-select-trigger');
-      if (trigger) {
-        const root = trigger.closest('.tm-dropdown');
-        const opening = !root.classList.contains('open');
-        closeDropdowns(root);
-        root.classList.toggle('open', opening);
-        return;
-      }
-
-      /*
-       * Logo：
-       * 单击下载；
-       * 拖动以后不触发。
-       */
-      const logo = event.target.closest('.tm-logo-host');
-      if (logo) {
-        if (panel.dataset.justDragged === '1') {
-          return;
-        }
-
-        await startQuickCurrent();
-        return;
-      }
-
       /*
        * 标题下载逻辑保持不变。
        */
@@ -3035,32 +2392,6 @@
       }
 
       try {
-        if (button.dataset.action === 'toggle-search') {
-          const wrap = button.closest('.tm-search-wrap');
-          const input = wrap?.querySelector('.tm-search');
-          if (!wrap || !input) {
-            return;
-          }
-
-          const opened = wrap.classList.toggle('open');
-          button.classList.toggle('active', opened);
-          if (opened) {
-            requestAnimationFrame(() => {
-              input.focus();
-              input.select();
-            });
-          } else {
-            input.blur();
-            if (input.value || state.search) {
-              input.value = '';
-              state.search = '';
-              renderItems();
-            }
-          }
-
-          return;
-        }
-
         if (button.dataset.action === 'download') {
           await startSelected();
           return;
@@ -3080,13 +2411,26 @@
       }
     });
     document.addEventListener('click', (event) => {
-      if (!event.target.closest(`#${PANEL_ID} .tm-dropdown`)) {
-        closeDropdowns();
+      /*
+       * 点外部关闭面板；
+       * 面板自身与工具栏按钮不算外部。
+       */
+      if (
+        !event.target.closest(`#${PANEL_ID}`) &&
+        !event.target.closest(`#${BUTTON_ID}`) &&
+        isPanelOpen()
+      ) {
+        closePanel();
       }
     });
     document.addEventListener('keydown', (event) => {
-      if (event.key === 'Escape') {
-        closeDropdowns();
+      if (event.key === 'Escape' && isPanelOpen()) {
+        closePanel();
+      }
+    });
+    window.addEventListener('resize', () => {
+      if (isPanelOpen()) {
+        positionPanel(document.getElementById(PANEL_ID));
       }
     });
     return panel;
@@ -3098,14 +2442,12 @@
    * =========================================================
    */
 
-  async function initPage(force = false) {
-    if (state.busy && !force) {
+  async function initPage() {
+    if (state.busy) {
       return;
     }
 
     const seq = ++state.initSeq;
-    createPanel();
-    mountOfficialLogo();
     setStatus('正在快速解析合集 / 分P…');
     setProgress(0, '解析中');
     const result = await parseResourcesFast();
@@ -3123,7 +2465,8 @@
         : '单视频';
     setStatus(`解析完成 · ${description}`, 'ok');
     setProgress(0, '等待');
-    renderItems();
+    state.parsedHref = location.href;
+    renderItems(true);
     return result;
   }
 
@@ -3136,29 +2479,37 @@
   async function refreshForUrlChange() {
     /*
      * 如果此时正在下载，
-     * 等当前任务结束后再解析新页面。
+     * 等当前任务结束后再处理新页面。
      */
     while (state.busy) {
       await sleep(300);
     }
 
-    await initPage();
+    /*
+     * 换页只补一次按钮，不做任何持续观察；
+     * 数据标记为过期：面板开着就立刻重解析，关着就等下次打开。
+     */
+    ensureToolbarButton();
+    state.parsedHref = '';
+    if (isPanelOpen()) {
+      await initPage();
+    }
   }
 
   function installSpaWatcher() {
-    const fire = () => window.dispatchEvent(new Event('tm-bili-urlchange'));
-    for (const name of ['pushState', 'replaceState']) {
-      const original = history[name];
-      history[name] = function (...args) {
-        const result = original.apply(this, args);
-        fire();
-        return result;
-      };
-    }
+    let refreshTimer = 0;
 
-    window.addEventListener('popstate', fire);
-    window.addEventListener('tm-bili-urlchange', () => {
-      setTimeout(() => {
+    /*
+     * 只轮询地址：不改写 history，也不做 DOM 观察。
+     * 门闩通过前不响应，避免首屏窗口内抢解析。
+     */
+    const refreshSoon = () => {
+      if (refreshTimer || !started || location.href === state.href) {
+        return;
+      }
+
+      refreshTimer = setTimeout(() => {
+        refreshTimer = 0;
         if (location.href === state.href) {
           return;
         }
@@ -3168,17 +2519,9 @@
           setStatus(`自动刷新失败：${err?.message || err}`, 'error');
         });
       }, 300);
-    });
-    setInterval(() => {
-      if (location.href === state.href) {
-        return;
-      }
+    };
 
-      state.href = location.href;
-      refreshForUrlChange().catch((err) => {
-        setStatus(`自动刷新失败：${err?.message || err}`, 'error');
-      });
-    }, 1000);
+    setInterval(refreshSoon, 2000);
   }
 
   /*
@@ -3188,852 +2531,159 @@
    */
 
   GM_addStyle(`
+    /*
+     * 设计令牌：18 个， 只保留「多处引用」或「改一处要同步多处」的值；
+     * 单次使用的尺寸、阴影、动效直接写在规则里。
+     * 主题色借 B 站品牌 token，改名时回退硬编码。
+     */
+    #${BUTTON_ID},
     #${PANEL_ID} {
-      --bili-blue:
-        ${BILI_BLUE};
-      --bili-blue-soft:
-        rgba(
-          0,
-          174,
-          236,
-          .09
-        );
-      --bili-blue-selected:
-        rgba(
-          0,
-          174,
-          236,
-          .13
-        );
-      --text:
-        #18191c;
-      --muted:
-        #9499a0;
-      --border:
-        #e3e5e7;
-      /*
-       * 所有可见控件统一圆角。
-       */
-      --radius:
-        12px;
-      position:
-        fixed;
-      left:
-        calc(
-          50% +
-          10px
-        );
-      right:
-        auto;
-      top:
-        72px;
-      width:
-        430px;
-      max-height:
-        calc(
-          100vh -
-          92px
-        );
-      z-index:
-        2147483646;
-      box-sizing:
-        border-box;
-      /*
-       * 自定义下拉菜单需要溢出窗口。
-       */
-      overflow:
-        visible;
-      color:
-        var(
-          --text
-        );
-      background:
-        rgba(
-          255,
-          255,
-          255,
-          .985
-        );
-      border:
-        1px solid
-        rgba(
-          0,
-          0,
-          0,
-          .07
-        );
-      border-radius:
-        var(
-          --radius
-        );
-      box-shadow:
-        0 12px 36px
-        rgba(
-          0,
-          0,
-          0,
-          .14
-        );
-      backdrop-filter:
-        blur(
-          18px
-        );
-      -webkit-backdrop-filter:
-        blur(
-          18px
-        );
-      font:
-        13px/1.45
-        -apple-system,
-        BlinkMacSystemFont,
-        "Segoe UI",
-        "Microsoft YaHei",
-        sans-serif;
-      transition:
-        width .18s ease,
-        box-shadow .18s ease;    }
+      /* 色彩 */
+      --tm-bilibili-accent: #00AEEC;
+      --tm-c: var(--brand_blue, --tm-bilibili-accent);
+      --tm-fg: #18191c;
+      --tm-fg2: #61666d;
+      --tm-fg3: #9499a0;
+      --tm-line: #e3e5e7;
+      --tm-bg: #fff;
+      --tm-bg2: #f1f2f3;
+      --tm-err: #d64242;
+
+      /* 字体 (使用 B 站字体) */
+      --tm-font: var(--video-page-danmaku-font-family);
+      --tm-fs: 13px;
+      --tm-fs-sm: 11px;
+
+      /* 间距（4px 基准）与控件高度 */
+      --tm-s1: 4px;
+      --tm-s2: 8px;
+      --tm-s3: 12px;
+      --tm-h: 28px;
+
+      /* 圆角 */
+      --tm-r: 4px;
+    }
+
+    /*
+     * 工具栏注入按钮：走 B 站自家 token，跟随页面主题。
+     */
+    #${BUTTON_ID} {
+      display: inline-flex;
+      align-items: center;
+      gap: var(--tm-s1);
+      padding: 0 var(--tm-s1);
+      border: 0;
+      outline: none;
+      background: transparent;
+      color: var(--text2, var(--tm-fg2));
+      font-family: var(--tm-font);
+      font-size: var(--tm-fs);
+      cursor: pointer;
+      transition: color 0.15s ease;
+    }
+
+    #${BUTTON_ID} svg {
+      width: 16px;
+      height: 16px;
+      display: block;
+      fill: none;
+      stroke: currentColor;
+      stroke-width: 1.8;
+      stroke-linecap: round;
+      stroke-linejoin: round;
+    }
+
+    #${BUTTON_ID}:hover {
+      color: var(--tm-c);
+    }
+
+    /*
+     * 面板：浅色锁定，背景与文本不随夜间模式变化。
+     */
+    #${PANEL_ID} {
+      position: absolute;
+      width: ${PANEL_WIDTH}px;
+      max-height: calc(100vh - 92px);
+      z-index: 2;
+      box-sizing: border-box;
+      padding: var(--tm-s2);
+      display: flex;
+      flex-direction: column;
+      gap: var(--tm-s2);
+      overflow: visible;
+      color: var(--tm-fg);
+      background: var(--tm-bg);
+      border: 1px solid var(--tm-line);
+      border-radius: var(--tm-r);
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.12);
+      font-family: var(--tm-font);
+      font-size: var(--tm-fs);
+      line-height: 1.45em;
+    }
+
+    #${PANEL_ID}.closed {
+      display: none;
+    }
 
     #${PANEL_ID} * {
-      box-sizing:
-        border-box;    }
-
-    #${PANEL_ID} button,
-    #${PANEL_ID} input {
-      font:
-        inherit;    }
+      box-sizing: border-box;
+    }
 
     /*
      * =====================================================
-     * Header
+     * 选项（清晰度 / 编码）
      * =====================================================
      */
 
-    #${PANEL_ID} .tm-head {
-      height:
-        76px;
-      padding:
-        0 13px
-        0 17px;
-      display:
-        flex;
-      align-items:
-        center;
-      justify-content:
-        space-between;
-      gap:
-        16px;
-      cursor:
-        grab;
-      user-select:
-        none;
-      background:
-        rgba(
-          255,
-          255,
-          255,
-          .985
-        );
-      border-radius:
-        var(
-          --radius
-        )
-        var(
-          --radius
-        )
-        0
-        0;
-      border-bottom:
-        1px solid
-        #f0f1f2;    }
-
-    #${PANEL_ID}
-    .tm-head.dragging {
-      cursor:
-        grabbing;    }
-
-    #${PANEL_ID} .tm-brand {
-      position:
-        relative;
-      width:
-        230px;
-      height:
-        76px;
-      flex:
-        0 0 230px;    }
-
-    #${PANEL_ID} .tm-brand-line {
-      position:
-        absolute;
-      left:
-        0;
-      top:
-        50%;
-      width:
-        100%;
-      height:
-        30px;
-      transform:
-        translateY(
-          -50%
-        );
-      display:
-        flex;
-      align-items:
-        center;
-      gap:
-        11px;    }
-
-    /*
-     * Logo：
-     * 不再有任何 hover / focus 蓝色高亮。
-     */
-    #${PANEL_ID} .tm-logo-host {
-      width:
-        78px;
-      height:
-        30px;
-      flex:
-        0 0 78px;
-      display:
-        flex;
-      align-items:
-        center;
-      justify-content:
-        flex-start;
-      overflow:
-        hidden;
-      color:
-        var(
-          --bili-blue
-        );
-      cursor:
-        pointer;
-      background:
-        transparent !important;
-      border:
-        none;
-      border-radius:
-        0;
-      outline:
-        none !important;
-      box-shadow:
-        none !important;
-      transition:
-        opacity .15s ease;    }
-
-    #${PANEL_ID}
-    .tm-logo-host:hover,
-    #${PANEL_ID}
-    .tm-logo-host:focus,
-    #${PANEL_ID}
-    .tm-logo-host:focus-visible,
-    #${PANEL_ID}
-    .tm-logo-host:active {
-      background:
-        transparent !important;
-      outline:
-        none !important;
-      box-shadow:
-        none !important;    }
-
-    #${PANEL_ID}
-    .tm-head.dragging
-    .tm-logo-host {
-      cursor:
-        grabbing;    }
-
-    #${PANEL_ID}
-    .quick-busy
-    .tm-logo-host,
-    #${PANEL_ID}.quick-busy
-    .tm-logo-host {
-      opacity:
-        .48;
-      cursor:
-        wait;    }
-
-    #${PANEL_ID}
-    .tm-logo-host.is-svg
-    .tm-bili-official-svg {
-      display:
-        block !important;
-      width:
-        78px !important;
-      height:
-        30px !important;
-      max-width:
-        78px !important;
-      max-height:
-        30px !important;
-      margin:
-        0 !important;
-      padding:
-        0 !important;
-      flex:
-        none !important;
-      color:
-        var(
-          --bili-blue
-        ) !important;    }
-
-    #${PANEL_ID}
-    .tm-logo-host.is-svg
-    .tm-bili-official-svg path,
-    #${PANEL_ID}
-    .tm-logo-host.is-svg
-    .tm-bili-official-svg use,
-    #${PANEL_ID}
-    .tm-logo-host.is-svg
-    .tm-bili-official-svg polygon {
-      fill:
-        var(
-          --bili-blue
-        ) !important;
-      color:
-        var(
-          --bili-blue
-        ) !important;    }
-
-    #${PANEL_ID} .tm-bili-fallback-logo {
-      display:
-        block;
-      width:
-        29px;
-      height:
-        29px;
-      object-fit:
-        contain;    }
-
-    #${PANEL_ID} .tm-brand-divider {
-      width:
-        1px;
-      height:
-        19px;
-      flex:
-        0 0 1px;
-      margin:
-        0 1px;
-      background:
-        var(
-          --border
-        );    }
-
-    #${PANEL_ID} .tm-brand-name {
-      flex:
-        0 0 auto;
-      color:
-        var(
-          --text
-        );
-      font-size:
-        18px;
-      line-height:
-        30px;
-      font-weight:
-        700;
-      letter-spacing:
-        -.25px;
-      white-space:
-        nowrap;    }
-
-    #${PANEL_ID} .tm-head-actions {
-      flex:
-        0 0 auto;
-      display:
-        flex;
-      align-items:
-        center;    }
-
-    #${PANEL_ID} .tm-icon-btn {
-      width:
-        36px;
-      height:
-        36px;
-      flex:
-        0 0 36px;
-      padding:
-        0;
-      display:
-        grid;
-      place-items:
-        center;
-      border:
-        1px solid
-        var(
-          --border
-        );
-      border-radius:
-        var(
-          --radius
-        );
-      color:
-        #61666d;
-      background:
-        #fff;
-      outline:
-        none;
-      font-size:
-        20px;
-      line-height:
-        1;
-      cursor:
-        pointer;
-      transition:
-        border-color .15s ease,
-        color .15s ease,
-        background .15s ease,
-        transform .1s ease;    }
-
-    #${PANEL_ID}
-    .tm-icon-btn:hover:not(:disabled) {
-      color:
-        var(
-          --bili-blue
-        );
-      border-color:
-        rgba(
-          0,
-          174,
-          236,
-          .44
-        );
-      background:
-        var(
-          --bili-blue-soft
-        );    }
-
-    #${PANEL_ID}
-    .tm-icon-btn:active:not(:disabled) {
-      transform:
-        scale(
-          .95
-        );    }
-
-    /*
-     * =====================================================
-     * 最小化
-     * =====================================================
-     */
-
-    #${PANEL_ID}.minimized {
-      width:
-        150px;
-      box-shadow:
-        0 9px 30px
-        rgba(
-          0,
-          0,
-          0,
-          .13
-        );    }
-
-    #${PANEL_ID}.minimized .tm-body {
-      display:
-        none;    }
-
-    #${PANEL_ID}.minimized .tm-head {
-      height:
-        70px;
-      padding:
-        0 12px
-        0 14px;
-      gap:
-        5px;
-      border-radius:
-        var(
-          --radius
-        );
-      border-bottom-color:
-        transparent;    }
-
-    #${PANEL_ID}.minimized .tm-brand {
-      width:
-        78px;
-      height:
-        70px;
-      flex:
-        0 0 78px;    }
-
-    #${PANEL_ID}.minimized .tm-brand-line {
-      width:
-        78px;    }
-
-    #${PANEL_ID}.minimized .tm-brand-divider,
-    #${PANEL_ID}.minimized .tm-brand-name {
-      display:
-        none;    }
-
-    #${PANEL_ID}.minimized .tm-icon-btn {
-      width:
-        34px;
-      height:
-        34px;
-      flex-basis:
-        34px;    }
-
-    /*
-     * =====================================================
-     * Body
-     * =====================================================
-     */
-
-    #${PANEL_ID} .tm-body {
-      padding:
-        12px 15px
-        14px;
-      display:
-        flex;
-      flex-direction:
-        column;
-      gap:
-        9px;
-      max-height:
-        calc(
-          100vh -
-          178px
-        );
-      background:
-        rgba(
-          255,
-          255,
-          255,
-          .985
-        );
-      border-radius:
-        0
-        0
-        var(
-          --radius
-        )
-        var(
-          --radius
-        );    }
-
-    #${PANEL_ID} .tm-row {
-      display:
-        grid;
+    #${PANEL_ID} .tm-options {
+      display: grid;
       grid-template-columns:
-        88px
-        1fr;
-      align-items:
-        center;
-      gap:
-        9px;    }
+        minmax(0, 1fr)
+        minmax(0, 1fr);
+      gap: var(--tm-s2);
+    }
 
-    #${PANEL_ID} .tm-row label {
-      color:
-        #61666d;
-      font-size:
-        14px;    }
+    #${PANEL_ID} .tm-options label {
+      display: flex;
+      flex-direction: column;
+      gap: var(--tm-s1);
+      color: var(--tm-fg2);
+    }
 
     /*
      * =====================================================
-     * 自定义下拉
+     * 原生下拉
      * =====================================================
      */
 
-    #${PANEL_ID} .tm-dropdown {
-      position:
-        relative;
-      min-width:
-        0;    }
-
-    #${PANEL_ID} .tm-select-trigger {
-      width:
-        100%;
-      height:
-        42px;
-      padding:
-        0 13px;
-      display:
-        flex;
-      align-items:
-        center;
-      justify-content:
-        space-between;
-      gap:
-        12px;
-      border:
-        1px solid
-        var(
-          --border
-        );
-      border-radius:
-        var(
-          --radius
-        );
-      color:
-        var(
-          --text
-        );
-      background:
-        #fff;
-      outline:
-        none;
-      cursor:
-        pointer;
-      text-align:
-        left;
+    #${PANEL_ID} .tm-select {
+      width: 100%;
+      height: var(--tm-h);
+      padding: 0 var(--tm-s2);
+      border: 1px solid var(--tm-line);
+      border-radius: var(--tm-r);
+      color: var(--tm-fg);
+      background: var(--tm-bg)
+        url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 20 20' fill='none' stroke='%2361666d' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'><path d='M5 7.5L10 12.5L15 7.5'/></svg>")
+        no-repeat right 8px center / 16px;
+      font: inherit;
+      outline: none;
+      cursor: pointer;
+      appearance: none;
+      -webkit-appearance: none;
       transition:
-        border-color .15s ease,
-        box-shadow .15s ease,
-        background .15s ease;    }
+        border-color 0.15s ease,
+        box-shadow 0.15s ease;
+    }
 
-    #${PANEL_ID}
-    .tm-select-trigger:hover:not(:disabled) {
-      border-color:
-        #c9ccd0;    }
+    #${PANEL_ID} .tm-select:hover {
+      border-color: color-mix(in srgb, var(--tm-fg2) 28%, var(--tm-line));
+    }
 
-    #${PANEL_ID} .tm-select-label {
-      min-width:
-        0;
-      overflow:
-        hidden;
-      white-space:
-        nowrap;
-      text-overflow:
-        ellipsis;    }
-
-    /*
-     * 箭头永远固定朝下。
-     * 打开和关闭均不旋转、不移动。
-     */
-    #${PANEL_ID} .tm-select-arrow {
-      width:
-        18px;
-      height:
-        18px;
-      flex:
-        0 0 18px;
-      display:
-        grid;
-      place-items:
-        center;
-      color:
-        #61666d;
-      transform:
-        none !important;    }
-
-    #${PANEL_ID} .tm-select-arrow svg {
-      width:
-        16px;
-      height:
-        16px;
-      display:
-        block;
-      fill:
-        none;
-      stroke:
-        currentColor;
-      stroke-width:
-        1.8;
-      stroke-linecap:
-        round;
-      stroke-linejoin:
-        round;    }
-
-    #${PANEL_ID}
-    .tm-dropdown.open
-    .tm-select-trigger {
-      border-color:
-        var(
-          --bili-blue
-        );
-      box-shadow:
-        0 0 0 3px
-        var(
-          --bili-blue-soft
-        );    }
-
-    #${PANEL_ID}
-    .tm-dropdown.open
-    .tm-select-arrow {
-      color:
-        #61666d;
-      transform:
-        none !important;    }
-
-    /*
-     * 菜单本体有内边距，
-     * 每个选项之间也有 6px 真正空隙。
-     */
-    #${PANEL_ID} .tm-select-menu {
-      position:
-        absolute;
-      left:
-        0;
-      right:
-        auto;
-      /*
-       * 菜单宽度跟随选项内容，
-       * 不再被触发器宽度截断。
-       */
-      min-width:
-        100%;
-      width:
-        max-content;
-      max-width:
-        calc(
-         100vw -
-          32px
-        );
-      top:
-        calc(
-          100% +
-          7px
-        );
-      z-index:
-        60;
-      /*
-       * 高度正好容纳 5 个选项：
-       * 上下留白 7×2 + 选项 40×5 + 间隔 6×4。
-       */
-      max-height:
-        238px;
-      padding:
-        7px;
-      display:
-        flex;
-      flex-direction:
-        column;
-      gap:
-        6px;
-      overflow-x:
-        hidden;
-      overflow-y:
-        auto;
-      opacity:
-        0;
-      visibility:
-        hidden;
-      transform:
-        translateY(
-          -4px
-        );
-      border:
-        1px solid
-        var(
-          --border
-        );
-      border-radius:
-        var(
-          --radius
-        );
-      background:
-        #fff;
-      box-shadow:
-        0 12px 30px
-        rgba(
-          0,
-          0,
-          0,
-          .15
-        );
-      transition:
-        opacity .12s ease,
-        transform .12s ease,
-        visibility .12s ease;    }
-
-    #${PANEL_ID}
-    .tm-dropdown.open
-    .tm-select-menu {
-      opacity:
-        1;
-      visibility:
-        visible;
-      transform:
-        translateY(
-          0
-        );    }
-
-    #${PANEL_ID} .tm-select-option {
-      width:
-        100%;
-      min-height:
-        40px;
-      flex:
-        0 0 auto;
-      padding:
-        0 12px;
-      display:
-        flex;
-      align-items:
-        center;
-      justify-content:
-        space-between;
-      gap:
-        10px;
-      border:
-        0;
-      border-radius:
-        var(
-          --radius
-        );
-      color:
-        var(
-          --text
-        );
-      background:
-        transparent;
-      outline:
-        none;
-      cursor:
-        pointer;
-      text-align:
-        left;
-      transition:
-        color .14s ease,
-        background-color .14s ease;    }
-
-    #${PANEL_ID}
-    .tm-select-option:hover:not(:disabled) {
-      color:
-        #008fc4;
-      background:
-        var(
-          --bili-blue-soft
-        );    }
-
-    #${PANEL_ID}
-    .tm-select-option.selected {
-      color:
-        #008fc4;
-      font-weight:
-        600;
-      background:
-        var(
-          --bili-blue-selected
-        );    }
-
-    #${PANEL_ID} .tm-option-text {
-      min-width:
-        0;
-      overflow:
-        hidden;
-      white-space:
-        nowrap;
-      text-overflow:
-        ellipsis;    }
-
-    #${PANEL_ID} .tm-option-check {
-      flex:
-        0 0 auto;
-      opacity:
-        0;
-      color:
-        var(
-          --bili-blue
-        );
-      font-size:
-        18px;
-      font-weight:
-        800;    }
-
-    #${PANEL_ID}
-    .tm-select-option.selected
-    .tm-option-check {
-      opacity:
-        1;    }
+    #${PANEL_ID} .tm-select:focus {
+      border-color: var(--tm-c);
+      box-shadow: 0 0 0 3px color-mix(in srgb, var(--tm-c) 12%, transparent);
+    }
 
     /*
      * =====================================================
@@ -4042,205 +2692,65 @@
      */
 
     #${PANEL_ID} .tm-list-head {
-      min-height:
-        32px;
-      display:
-        flex;
-      align-items:
-        center;
-      justify-content:
-        space-between;
-      gap:
-        10px;    }
+      min-height: calc(var(--tm-h) + var(--tm-s1));
+      display: flex;
+      align-items: center;
+      gap: var(--tm-s3);
+    }
 
     #${PANEL_ID} .tm-list-tools {
-      min-width:
-        0;
-      display:
-        flex;
-      align-items:
-        center;
-      justify-content:
-        flex-end;
-      gap:
-        7px;    }
-
-    #${PANEL_ID} .tm-search-wrap {
-      min-width:
-        0;
-      display:
-        flex;
-      align-items:
-        center;
-      justify-content:
-        flex-end;
-      gap:
-        7px;    }
+      flex: 1 1 auto;
+      min-width: 0;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
 
     #${PANEL_ID} .tm-search {
-      width:
-        0;
-      min-width:
-        0;
-      height:
-        36px;
-      padding:
-        0;
-      opacity:
-        0;
-      pointer-events:
-        none;
-      border:
-        1px solid
-        transparent;
-      border-radius:
-        var(
-          --radius
-        );
-      color:
-        var(
-          --text
-        );
-      background:
-        #fff;
-      outline:
-        none;
+      flex: 1 1 auto;
+      min-width: 0;
+      height: var(--tm-h);
+      padding: 0 10px;
+      border: 1px solid var(--tm-line);
+      border-radius: var(--tm-r);
+      color: var(--tm-fg);
+      background: var(--tm-bg);
+      font: inherit;
+      outline: none;
       transition:
-        width .18s ease,
-        padding .18s ease,
-        opacity .12s ease,
-        border-color .12s ease,
-        box-shadow .15s ease;    }
-
-    #${PANEL_ID}
-    .tm-search-wrap.open
-    .tm-search {
-      width:
-        180px;
-      padding:
-        0 10px;
-      opacity:
-        1;
-      pointer-events:
-        auto;
-      border-color:
-        var(
-          --border
-        );    }
+        border-color 0.15s ease,
+        box-shadow 0.15s ease;
+    }
 
     #${PANEL_ID} .tm-search:focus {
-      border-color:
-        var(
-          --bili-blue
-        );
-      box-shadow:
-        0 0 0 3px
-        var(
-          --bili-blue-soft
-        );    }
-
-    #${PANEL_ID} .tm-search-toggle {
-      width:
-        36px;
-      height:
-        36px;
-      flex:
-        0 0 36px;
-      padding:
-        0;
-      display:
-        grid;
-      place-items:
-        center;
-      border:
-        1px solid
-        var(
-          --border
-        );
-      border-radius:
-        var(
-          --radius
-        );
-      color:
-        #61666d;
-      background:
-        #fff;
-      outline:
-        none;
-      cursor:
-        pointer;    }
-
-    #${PANEL_ID}
-    .tm-search-toggle:hover:not(:disabled),
-    #${PANEL_ID}
-    .tm-search-toggle.active {
-      color:
-        var(
-          --bili-blue
-        );
-      border-color:
-        rgba(
-          0,
-          174,
-          236,
-          .44
-        );
-      background:
-        var(
-          --bili-blue-soft
-        );    }
-
-    #${PANEL_ID} .tm-search-toggle svg {
-      width:
-        17px;
-      height:
-        17px;
-      fill:
-        none;
-      stroke:
-        currentColor;
-      stroke-width:
-        1.8;
-      stroke-linecap:
-        round;    }
+      border-color: var(--tm-c);
+      box-shadow: 0 0 0 3px color-mix(in srgb, var(--tm-c) 12%, transparent);
+    }
 
     #${PANEL_ID} .tm-select-all-wrap {
-      display:
-        inline-flex;
-      align-items:
-        center;
-      gap:
-        7px;
-      color:
-        #61666d;
-      font-weight:
-        500;
-      cursor:
-        pointer;
-      user-select:
-        none;    }
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      color: var(--tm-fg2);
+      font-weight: 500;
+      cursor: pointer;
+      user-select: none;
+    }
 
     #${PANEL_ID} input[type="checkbox"] {
-      width:
-        18px;
-      height:
-        18px;
-      margin:
-        0;
-      accent-color:
-        var(
-          --bili-blue
-        );
-      cursor:
-        pointer;    }
+      width: 18px;
+      height: 18px;
+      margin: 0;
+      accent-color: var(--tm-c);
+      cursor: pointer;
+    }
 
     #${PANEL_ID} .tm-items-hint {
-      color:
-        var(
-          --muted
-        );
-      font-size:
-        11px;    }
+      flex: 0 0 auto;
+      color: var(--tm-fg3);
+      font-size: var(--tm-fs-sm);
+      white-space: nowrap;
+    }
 
     /*
      * =====================================================
@@ -4249,157 +2759,79 @@
      */
 
     #${PANEL_ID} .tm-items {
-      position:
-        relative;
-      min-height:
-        0;
-      max-height:
-        320px;
-      overflow:
-        auto;
-      border:
-        1px solid
-        var(
-          --border
-        );
-      border-radius:
-        var(
-          --radius
-        );
-      background:
-        #f7f8f9;
-      scroll-behavior:
-        auto;    }
+      /* 相对定位给行内 offsetTop 提供参照 */
+      position: relative;
+      max-height: 320px;
+      overflow: auto;
+      border: 1px solid var(--tm-line);
+      border-radius: var(--tm-r);
+      background: var(--tm-bg2);
+      scroll-behavior: auto;
+    }
 
-    #${PANEL_ID} .tm-items::-webkit-scrollbar,
-    #${PANEL_ID} .tm-select-menu::-webkit-scrollbar {
-      width:
-        6px;    }
+    #${PANEL_ID} .tm-items::-webkit-scrollbar {
+      width: 6px;
+    }
 
-    #${PANEL_ID} .tm-items::-webkit-scrollbar-thumb,
-    #${PANEL_ID} .tm-select-menu::-webkit-scrollbar-thumb {
-      border-radius:
-        999px;
-      background:
-        #d3d6d9;    }
+    #${PANEL_ID} .tm-items::-webkit-scrollbar-thumb {
+      background: color-mix(in srgb, var(--tm-fg3) 45%, var(--tm-bg));
+    }
 
     #${PANEL_ID} .tm-item {
-      min-height:
-        46px;
-      padding:
-        6px 10px;
-      display:
-        grid;
+      min-height: 26px;
+      padding: 0 var(--tm-s3);
+      display: grid;
       grid-template-columns:
-        20px
+        18px
         max-content
-        minmax(
-          0,
-          1fr
-        );
-      align-items:
-        center;
-      column-gap:
-        7px;
-      background:
-        transparent;
-      transition:
-        background-color .2s ease;    }
+        minmax(0, 1fr);
+      align-items: center;
+      column-gap: 6px;
+      background: transparent;
+      transition: background-color 0.15s ease;
+    }
 
-    #${PANEL_ID}
-    .tm-item + .tm-item {
-      border-top:
-        1px solid
-        #e9eaec;    }
+    #${PANEL_ID} .tm-item + .tm-item {
+      border-top: 1px solid var(--tm-line);
+    }
 
-    #${PANEL_ID}
-    .tm-item:hover {
-      background:
-        #fff;    }
+    #${PANEL_ID} .tm-item:hover {
+      background: var(--tm-bg);
+    }
 
     #${PANEL_ID} .tm-item-index {
-      color:
-        var(
-          --muted
-        );
-      white-space:
-        nowrap;
-      font-variant-numeric:
-        tabular-nums;
-      transition:
-        color .2s ease;    }
+      color: var(--tm-fg3);
+      white-space: nowrap;
+      font-variant-numeric: tabular-nums;
+      transition: color 0.15s ease;
+    }
 
     #${PANEL_ID} .tm-item-title {
-      min-width:
-        0;
-      padding:
-        6px 7px;
-      overflow:
-        hidden;
-      white-space:
-        nowrap;
-      text-overflow:
-        ellipsis;
-      border-radius:
-        var(
-          --radius
-        );
-      color:
-        var(
-          --text
-        );
-      cursor:
-        pointer;
-      transition:
-        color .2s ease,
-        background-color .2s ease;    }
+      min-width: 0;
+      padding: var(--tm-s1) 6px;
+      overflow: hidden;
+      white-space: nowrap;
+      text-overflow: ellipsis;
+      border-radius: var(--tm-r);
+      color: var(--tm-fg);
+      cursor: pointer;
+    }
 
-    #${PANEL_ID}
-    .tm-item-title:hover,
-    #${PANEL_ID}
-    .tm-item.tm-current-flash
-    .tm-item-title {
-      color:
-        var(
-          --bili-blue
-        );
-      background:
-        var(
-          --bili-blue-soft
-        );    }
+    #${PANEL_ID} .tm-item-title:hover,
+    #${PANEL_ID} .tm-item.tm-current-flash .tm-item-title {
+      color: var(--tm-c);
+      background: color-mix(in srgb, var(--tm-c) 9%, transparent);
+    }
 
-    #${PANEL_ID}
-    .tm-item.tm-current-flash
-    .tm-item-index {
-      color:
-        var(
-          --bili-blue
-        );    }
+    #${PANEL_ID} .tm-item.tm-current-flash .tm-item-index {
+      color: var(--tm-c);
+    }
 
     #${PANEL_ID} .tm-empty {
-      padding:
-        20px;
-      color:
-        var(
-          --muted
-        );
-      text-align:
-        center;    }
-
-    #${PANEL_ID} .tm-summary {
-      display:
-        flex;
-      align-items:
-        center;
-      justify-content:
-        space-between;
-      color:
-        var(
-          --muted
-        );
-      font-size:
-        11px;    }
-
+      padding: 20px;
+      color: var(--tm-fg3);
+      text-align: center;
+    }
     /*
      * =====================================================
      * 下载
@@ -4408,95 +2840,48 @@
 
     #${PANEL_ID} .tm-download-actions,
     #${PANEL_ID} .tm-subtitle-actions {
-      display:
-        grid;
+      display: grid;
       grid-template-columns:
-        minmax(
-          0,
-          1fr
-        )
-        minmax(
-          0,
-          1fr
-        );
-      gap:
-        8px;    }
+        minmax(0, 1fr)
+        minmax(0, 1fr);
+      gap: var(--tm-s2);
+    }
 
     #${PANEL_ID} .tm-subtitle-actions {
       grid-template-columns:
-        150px
-        92px
-        minmax(
-          0,
-          1fr
-        );    }
+        minmax(0, 1.1fr)
+        76px
+        minmax(0, 1.5fr);
+    }
 
     #${PANEL_ID} .tm-download {
-      width:
-        100%;
-      min-height:
-        42px;
-      padding:
-        0 10px;
-      border:
-        0;
-      border-radius:
-        var(
-          --radius
-        );
-      color:
-        #fff;
-      background:
-        linear-gradient(
-          135deg,
-          #00aeec 0%,
-          #22bce9 100%
-        );
-      font-weight:
-        700;
-      cursor:
-        pointer;
-      box-shadow:
-        0 5px 15px
-        rgba(
-          0,
-          174,
-          236,
-          .18
-        );
+      width: 100%;
+      height: var(--tm-h);
+      padding: 0 10px;
+      border: 0;
+      border-radius: var(--tm-r);
+      color: #fff;
+      background: var(--tm-c);
+      font: inherit;
+      cursor: pointer;
       transition:
-        filter .15s ease,
-        transform .1s ease,
-        box-shadow .15s ease;    }
+        filter 0.15s ease,
+        transform 0.1s ease;
+    }
 
-    #${PANEL_ID}
-    .tm-download:hover:not(:disabled) {
-      filter:
-        brightness(
-          1.055
-        );
-      box-shadow:
-        0 6px 18px
-        rgba(
-          0,
-          174,
-          236,
-          .26
-        );    }
+    #${PANEL_ID} .tm-download:hover:not(:disabled) {
+      filter: brightness(1.055);
+    }
 
-    #${PANEL_ID}
-    .tm-download:active:not(:disabled) {
-      transform:
-        scale(
-          .985
-        );    }
+    #${PANEL_ID} .tm-download:active:not(:disabled) {
+      transform: scale(0.985);
+    }
 
     #${PANEL_ID} button:disabled,
     #${PANEL_ID} input:disabled {
-      opacity:
-        .52;
-      cursor:
-        not-allowed;    }
+      opacity: 0.52;
+      cursor: not-allowed;
+    }
 
     /*
      * =====================================================
@@ -4505,244 +2890,131 @@
      */
 
     #${PANEL_ID} .tm-status-card {
-      padding:
-        9px 10px
-        7px;
-      border-radius:
-        var(
-          --radius
-        );
-      background:
-        #f6f7f8;    }
+      padding: var(--tm-s2) 10px;
+      border-radius: var(--tm-r);
+      background: var(--tm-bg2);
+    }
 
     #${PANEL_ID} .tm-status-line {
-      min-width:
-        0;
-      display:
-        flex;
-      align-items:
-        center;
-      justify-content:
-        space-between;
-      gap:
-        8px;    }
+      min-width: 0;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: var(--tm-s2);
+    }
 
     #${PANEL_ID} .tm-status {
-      min-width:
-        0;
-      flex:
-        1 1 auto;
-      overflow:
-        hidden;
-      color:
-        #61666d;
-      white-space:
-        nowrap;
-      text-overflow:
-        ellipsis;    }
+      min-width: 0;
+      flex: 1 1 auto;
+      overflow: hidden;
+      color: var(--tm-fg2);
+      white-space: nowrap;
+      text-overflow: ellipsis;
+    }
 
-    #${PANEL_ID}
-    .tm-status[data-type="ok"] {
-      color:
-        #008fc4;    }
+    #${PANEL_ID} .tm-status[data-type="ok"] {
+      color: var(--tm-c);
+    }
 
-    #${PANEL_ID}
-    .tm-status[data-type="error"] {
-      color:
-        #d64242;    }
+    #${PANEL_ID} .tm-status[data-type="error"] {
+      color: var(--tm-err);
+    }
 
     #${PANEL_ID} .tm-progress-text {
-      flex:
-        0 0 auto;
-      max-width:
-        150px;
-      overflow:
-        hidden;
-      color:
-        var(
-          --muted
-        );
-      font-size:
-        10.5px;
-      white-space:
-        nowrap;
-      text-overflow:
-        ellipsis;
-      text-align:
-        right;    }
+      flex: 0 0 auto;
+      max-width: 150px;
+      overflow: hidden;
+      color: var(--tm-fg3);
+      font-size: var(--tm-fs-sm);
+      white-space: nowrap;
+      text-overflow: ellipsis;
+      text-align: right;
+    }
 
     #${PANEL_ID} .tm-progress-track {
-      height:
-        3px;
-      margin-top:
-        6px;
-      overflow:
-        hidden;
-      border-radius:
-        999px;
-      background:
-        var(
-          --border
-        );    }
+      height: 3px;
+      margin-top: 6px;
+      overflow: hidden;
+      border-radius: 999px;
+      background: var(--tm-line);
+    }
 
     #${PANEL_ID} .tm-progress-fill {
-      width:
-        0;
-      height:
-        100%;
-      border-radius:
-        999px;
-      background:
-        var(
-          --bili-blue
-        );
-      transition:
-        width .18s ease;    }
-
-    /*
-     * =====================================================
-     * Logo 下载提示
-     * =====================================================
-     */
-
-    #${PANEL_ID}-quick-toast {
-      position:
-        fixed;
-      z-index:
-        2147483647;
-      max-width:
-        330px;
-      padding:
-        10px 13px;
-      opacity:
-        0;
-      visibility:
-        hidden;
-      transform:
-        translateY(
-          -5px
-        );
-      border:
-        1px solid
-        rgba(
-          0,
-          174,
-          236,
-          .22
-        );
-      border-radius:
-        12px;
-      color:
-        #0078a8;
-      background:
-        rgba(
-          255,
-          255,
-          255,
-          .985
-        );
-      box-shadow:
-        0 10px 28px
-        rgba(
-          0,
-          0,
-          0,
-          .16
-        );
-      font:
-        13px/1.45
-        -apple-system,
-        BlinkMacSystemFont,
-        "Segoe UI",
-        "Microsoft YaHei",
-        sans-serif;
-      transition:
-        opacity .14s ease,
-        transform .14s ease,
-        visibility .14s ease;
-      pointer-events:
-        none;    }
-
-    #${PANEL_ID}-quick-toast.show {
-      opacity:
-        1;
-      visibility:
-        visible;
-      transform:
-        translateY(
-          0
-        );    }
-
-    #${PANEL_ID}-quick-toast[data-type="error"] {
-      color:
-        #d64242;
-      border-color:
-        rgba(
-          214,
-          66,
-          66,
-          .22
-        );    }
-
-    #${PANEL_ID}-quick-toast[data-type="ok"] {
-      color:
-        #008fc4;    }
-
-    #${PANEL_ID}-quick-toast[data-type="warn"] {
-      color:
-        #a66a00;
-      border-color:
-        rgba(
-          166,
-          106,
-          0,
-          .20
-        );    }
-
-    @media (
-      max-width:
-      900px
-    ) {
-      #${PANEL_ID} {
-        left:
-          8px;
-        right:
-          auto;
-        top:
-          62px;
-        width:
-          min(
-            430px,
-            calc(
-              100vw -
-              16px
-            )
-          );      }
-
-      #${PANEL_ID}.minimized {
-        width:
-          min(
-            150px,
-            calc(
-              100vw -
-              16px
-            )
-          );      }
-
-      #${PANEL_ID} .tm-subtitle-actions {
-        grid-template-columns:
-          130px
-          82px
-          minmax(
-            0,
-            1fr
-          );      }
+      width: 0;
+      height: 100%;
+      border-radius: 999px;
+      background: var(--tm-c);
+      transition: width 0.2s ease;
     }
   `);
-  createPanel();
+  /*
+   * 启动只做一次：注入按钮 + 建面板。
+   * 解析不在这里跑（面板默认关闭），等打开面板时按需触发。
+   */
+  let started = false;
+
+  function startApp() {
+    if (started) {
+      return;
+    }
+
+    started = true;
+    /*
+     * 门闩期间可能已经发生过 SPA 跳转，以当前地址为准，
+     * 避免启动后立刻被轮询判定为"换页"而重解析一次。
+     */
+    state.href = location.href;
+    createPanel();
+  }
+
+  /*
+   * 播放器就绪门闩：
+   * 等到"播放器已有元数据 + 控制条已渲染"再静置一段时间，
+   * 把整个脚本的动作推迟到页面彻底稳定之后。
+   */
+  const PLAYER_SELECTOR = '#bilibili-player video, #bilibili-player bwp-video';
+  const SETTLE_MS = 2000;
+
+  function playerSettled() {
+    const video = document.querySelector(PLAYER_SELECTOR);
+    return (
+      !!video &&
+      video.readyState >= 1 &&
+      !!document.querySelector('.bpx-player-ctrl-playbackrate-menu')
+    );
+  }
+
+  async function waitForPlayerSettled() {
+    /* 最多等 30s，等不到就走兜底路径 */
+    for (let attempt = 0; attempt < 100; attempt += 1) {
+      if (playerSettled()) {
+        return true;
+      }
+
+      await sleep(300);
+    }
+
+    return false;
+  }
+
+  async function boot() {
+    const settled = await waitForPlayerSettled();
+    if (settled) {
+      await sleep(SETTLE_MS);
+    }
+
+    /*
+     * 时机到位后只注入一次，之后不做任何检测/校正/重试。
+     * 工具栏没找到就放弃本次加载。
+     */
+    if (!ensureToolbarButton()) {
+      console.warn('[BiliDL] 未找到工具栏，脚本未启动');
+      return;
+    }
+
+    startApp();
+  }
+
   installSpaWatcher();
-  initPage().catch((err) => {
-    console.error('[BiliDL] init failed:', err);
-    setStatus(`初始化失败：${err?.message || err}`, 'error');
-  });
+  boot();
 })();
